@@ -1,0 +1,256 @@
+---
+title: "projet"
+output:
+  pdf_document: default
+  html_document: default
+date: "2026-04-08"
+---
+##Analyse de Sentiments des Avis Amazon : Instruments de Musique
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+## I. Introduction et Importation des Données
+
+Ce projet a pour objectif de prédire la polarité (positive ou négative) des commentaires clients d'Amazon portant sur des instruments de musique. Dans cette première phase, nous mettons en place notre environnement de travail en chargeant les bibliothèques nécessaires au traitement de données (tidyverse), à l'analyse textuelle (tm, wordcloud) et au machine learning (caret, randomForest). Nous procédons ensuite à l'importation du jeu de données brut pour une première inspection de sa structure.
+```{r}
+library(tidyverse)
+library(tm)
+library(lubridate)
+library(lubridate)
+library(ggplot2)
+library(wordcloud)
+library(caret)
+library(randomForest)
+df = read.csv('Musical_instruments_reviews.csv')
+df
+summary(df)
+```
+## II. Nettoyage et Préparation des Données (Data Cleaning)
+
+La qualité des résultats d'un modèle de Machine Learning dépend directement de la propreté des données en entrée. Dans cette section, nous procédons au nettoyage rigoureux de notre jeu de données.
+
+Tout d'abord, nous convertissons les notes (overall) en format numérique pour filtrer les lignes incohérentes ou manquantes. Ensuite, nous normalisons les informations temporelles en transformant les dates textuelles en objets de type Date reconnus par R. Enfin, nous utilisons des expressions régulières pour décomposer la colonne helpful : d'une chaîne de caractères complexe, nous extrayons deux variables numériques distinctes (les votes 'utiles' et le total des votes). Cette étape est cruciale pour transformer des informations brutes en indicateurs quantitatifs exploitables.
+```{r}
+#  Conversion en numérique
+df$overall <- as.numeric(df$overall)
+
+#  Filtrage 
+df <- df %>% filter(!is.na(overall)) %>% filter(overall >= 1 & overall <= 5)
+
+#  Dates et temps
+df$reviewTime <- as.Date(df$reviewTime, format = "%m %d, %Y")
+df$unixReviewTime <- as.numeric(df$unixReviewTime)
+
+#  Extraction des votes helpful
+df$helpful_votes <- as.numeric(gsub("\\[([0-9]+),.*", "\\1", df$helpful))
+df$total_votes <- as.numeric(gsub(".*\\[[0-9]+, ([0-9]+)\\].*", "\\1", df$helpful))
+
+#  Vérification
+head(df)
+summary(df)
+```
+## III. Analyse des Sentiments et Prétraitement Textuel (NLP)
+
+Dans cette étape, nous passons à la phase cruciale du Natural Language Processing (NLP). Nous commençons par définir notre variable cible : tout avis ayant une note strictement supérieure à 3 est considéré comme 'Positive', les autres comme 'Negative'.
+
+Nous explorons ensuite la structure des messages en calculant la longueur des commentaires (review_len). Cette statistique nous permet de vérifier s'il existe une différence de comportement rédactionnel entre les clients satisfaits et les clients mécontents.
+
+Enfin, nous préparons le texte pour l'algorithme. Le langage humain est complexe et contient beaucoup d'informations inutiles pour une machine (ponctuation, majuscules, mots de liaison comme 'the' ou 'is'). Nous appliquons une série de transformations au corpus : passage en minuscules, suppression de la ponctuation, des chiffres et des 'mots vides' (stopwords). Ce nettoyage permet de réduire la dimensionnalité des données et de se concentrer sur les mots porteurs de sens émotionnel.
+```{r}
+# 1. Création de la variable cible
+df$sentiment <- ifelse(df$overall > 3, "Positive", "Negative")
+df$sentiment <- as.factor(df$sentiment)
+
+# 2. Analyse de la longueur des avis
+df$review_len <- nchar(df$reviewText)
+aggregate(review_len ~ sentiment, data = df, mean)
+
+# 3. Prétraitement du texte (NLP)
+mon_corpus <- VCorpus(VectorSource(df$reviewText))
+mon_corpus <- tm_map(mon_corpus, content_transformer(tolower))
+mon_corpus <- tm_map(mon_corpus, removePunctuation)
+mon_corpus <- tm_map(mon_corpus, removeNumbers)
+mon_corpus <- tm_map(mon_corpus, removeWords, stopwords("english"))
+mon_corpus <- tm_map(mon_corpus, stripWhitespace)
+
+# 4. Sauvegarde du texte nettoyé
+df$review_clean <- sapply(mon_corpus, as.character)
+
+# Vérification
+head(df[, c("reviewText", "review_clean")], 2)
+# Enregistrement travail propre dans un nouveau fichier
+write.csv(df, "musical_reviews_clean.csv", row.names = FALSE)
+```
+## IV. Visualisation des Données et Analyse Descriptive
+
+Après avoir préparé nos variables, nous procédons à une analyse visuelle pour mieux comprendre la distribution de la satisfaction client. Le graphique à barres ci-dessous illustre clairement la structure de notre jeu de données : nous observons une prédominance massive des avis positifs par rapport aux avis négatifs.
+
+Cette étape de visualisation est fondamentale en Data Science car elle confirme le phénomène de 'déséquilibre de classes' (class imbalance). Cette observation est cruciale pour la suite de notre projet, car elle influencera directement l'interprétation des performances de nos futurs modèles de Machine Learning. Un modèle qui prédirait systématiquement la classe majoritaire obtiendrait une précision élevée, mais ne serait pas réellement performant pour détecter l'insatisfaction.
+```{r}
+# On fait le graphique
+ggplot(df, aes(x = sentiment, fill = sentiment)) +
+  geom_bar() +
+  theme_minimal() +
+  labs(title = "Analyse de la satisfaction client", 
+       subtitle = "Basé sur 9684 avis d'instruments de musique")
+
+```
+## V. Analyse Sémantique : Nuages de Mots (Word Clouds)
+
+Pour compléter notre analyse statistique, nous utilisons la visualisation par nuages de mots. Cette méthode permet de représenter graphiquement la fréquence d'apparition des termes au sein du corpus : plus un mot est écrit fréquemment par les clients, plus sa taille est imposante dans l'image.
+
+Cette étape nous permet de valider la pertinence de notre prétraitement. Nous cherchons à vérifier si des mots thématiques (comme 'guitar', 'strings' ou 'pedal') émergent, tout en s'assurant que les mots vides ont bien été éliminés. C'est une première exploration de l'univers lexical de nos clients qui nous donne des indices sur les sujets les plus discutés dans la catégorie des instruments de musique.
+```{r}
+# On définit une palette de couleurs jolies
+pal <- brewer.pal(8, "Dark2")
+
+# On génère le nuage
+# scale = c(3, 0.5) ajuste la taille des mots
+wordcloud(mon_corpus, 
+          max.words = 100, 
+          random.order = FALSE, 
+          colors = pal, 
+          scale = c(3, 0.5))
+```
+## VI. Evolution temporelle des avis
+ Il est intéressant d'observer l'évolution temporelle de notre base de données. Ce graphique montre la croissance du volume d'avis postés au fil des années, ce qui témoigne de l'activité croissante de la plateforme pour cette catégorie d'instruments.
+
+```{r}
+# On crée une colonne pour l'année
+df$year <- format(df$reviewTime, "%Y")
+
+# Graphique de l'évolution
+ggplot(df, aes(x = year)) +
+  geom_bar(fill = "darkorange") +
+  theme_minimal() +
+  labs(title = "Évolution du nombre d'avis par année",
+       x = "Année",
+       y = "Nombre de commentaires publiés")
+```
+## VIII. Analyse de l'Utilité des Avis (Helpfulness)
+
+Au-delà du contenu textuel, nous disposons de métadonnées sur l'interaction entre les utilisateurs. Nous analysons ici si le sentiment d'un avis influence sa pertinence perçue par la communauté. En comparant le nombre moyen de votes 'utiles' reçus par les avis positifs et négatifs, nous cherchons à savoir si les critiques constructives ou les mises en garde (avis négatifs) reçoivent plus d'attention que les éloges. Cette analyse permet de comprendre quel type d'information est le plus recherché par les futurs acheteurs avant leur prise de décision.
+```{r}
+# 1. Calculer la moyenne des votes utiles par sentiment
+utilite_sentiment <- aggregate(helpful_votes ~ sentiment, data = df, mean)
+
+# 2. Création du graphique de comparaison
+ggplot(utilite_sentiment, aes(x = sentiment, y = helpful_votes, fill = sentiment)) +
+  geom_col(width = 0.6) +
+  scale_fill_manual(values = c("Negative" = "#E41A1C", "Positive" = "#4DAF4A")) +
+  theme_minimal() +
+  labs(title = "Utilité moyenne des avis selon le sentiment",
+       subtitle = "Nombre moyen de votes 'Helpful' reçus par commentaire",
+       x = "Catégorie de Sentiment",
+       y = "Moyenne des votes utiles") +
+  geom_text(aes(label = round(helpful_votes, 2)), vjust = -0.5) # Affiche les chiffres au-dessus
+```
+
+## VIII. Vectorisation et Préparation du Jeu de Données final
+
+Pour que les algorithmes de Machine Learning puissent traiter nos données, nous devons transformer notre corpus de texte nettoyé en une structure mathématique appelée Matrice Document-Terme (DTM). Dans cette matrice, chaque ligne représente un avis client et chaque colonne correspond à un mot unique. Les cellules contiennent la fréquence d'apparition de chaque mot.
+
+Cependant, une DTM brute contient souvent des dizaines de milliers de mots, dont beaucoup sont trop rares pour être statistiquement pertinents. Nous appliquons donc une réduction de la 'Sparsity' (parcimonie) : nous ne conservons que les termes présents dans au moins 1% des documents. Cela nous permet de passer d'environ 27 000 mots à un ensemble plus robuste de 724 variables.
+
+Enfin, nous finalisons notre tableau de données en y intégrant la variable cible sentiment et nous divisons nos données en deux ensembles distincts : 80% pour l'entraînement (pour que le modèle apprenne) et 20% pour le test (pour évaluer ses performances sur des données qu'il n'a jamais vues).
+```{r}
+# On crée la matrice Document-Terme
+dtm <- DocumentTermMatrix(mon_corpus)
+
+# On regarde sa taille d'origine (normalement environ 27 000 mots)
+dtm
+# removeSparseTerms(matrice, seuil)
+# 0.99 signifie : "Supprime les mots qui sont absents dans plus de 99% des documents"
+dtm_reduite <- removeSparseTerms(dtm, 0.99)
+
+# On vérifie la nouvelle taille (tu devrais avoir entre 500 et 800 mots)
+dtm_reduite
+# A. Transformation en matrice puis en data.frame
+df_final <- as.data.frame(as.matrix(dtm_reduite))
+
+# B. Nettoyage des noms de colonnes 
+colnames(df_final) <- make.names(colnames(df_final))
+
+# C. AJOUTER LA CIBLE : On récupère le sentiment du tableau d'origine
+df_final$sentiment <- df$sentiment
+
+# D. Vérification finale du tableau
+# On regarde les 5 premières lignes et les 5 dernières colonnes (pour voir le sentiment)
+dim(df_final)
+head(df_final[, (ncol(df_final)-5):ncol(df_final)])
+
+# On fixe le hasard pour avoir les mêmes résultats
+set.seed(123)
+
+# On crée l'index de séparation
+index <- createDataPartition(df_final$sentiment, p = 0.8, list = FALSE)
+
+# On sépare
+train_data <- df_final[index, ]
+test_data  <- df_final[-index, ]
+```
+
+## IX. Premier Modèle : K-Plus Proches Voisins (KNN)Le premier algorithme que nous mettons en œuvre est le K-Nearest Neighbors (KNN). Le principe de ce modèle est de classifier un document en observant la classe majoritaire de ses $k$ voisins les plus similaires dans l'espace vectoriel des mots.Pour garantir la fiabilité de nos résultats et éviter le sur-apprentissage, nous utilisons une validation croisée (Cross-Validation) à 3 plis (3-fold). Cette technique divise le jeu d'entraînement en trois parties pour tester le modèle sur des données qu'il n'a pas utilisées lors de sa phase d'apprentissage immédiate. Nous laissons l'algorithme tester automatiquement trois valeurs différentes pour le paramètre $k$ afin de sélectionner celle qui offre la meilleure précision (Accuracy).Une fois l'entraînement terminé, nous confrontons le modèle aux données de test (les 20% mis de côté au début) pour générer une matrice de confusion. Ce tableau est l'outil ultime pour mesurer si le modèle parvient réellement à distinguer les avis négatifs des positifs.
+```{r}
+ # Séparation 80% Entraînement / 20% Test
+set.seed(123)
+index <- createDataPartition(df_final$sentiment, p = 0.8, list = FALSE)
+
+train_set <- df_final[index, ]
+test_set  <- df_final[-index, ]
+
+#  Configuration de l'entraînement (Cross-Validation)
+# On demande à R de tester le modèle 3 fois sur des morceaux différents pour être sûr du score
+control <- trainControl(method = "cv", number = 3)
+
+# 4. Lancement de l'apprentissage (Attention : peut prendre 1 à 2 minutes)
+modele_knn <- train(sentiment ~ ., 
+                    data = train_set, 
+                    method = "knn", 
+                    trControl = control,
+                    tuneLength = 3)
+
+# 5. Afficher le résultat de l'apprentissage
+modele_knn
+# On fait le test final sur les données d'examen (20%)
+predictions <- predict(modele_knn, newdata = test_set)
+
+# On affiche le tableau de vérité
+confusionMatrix(predictions, test_set$sentiment)
+```
+
+## X. Modèle Avancé : Forêt Aléatoire (Random Forest)
+
+Pour tenter d'améliorer nos capacités de détection, notamment sur les avis négatifs, nous mettons en œuvre un second algorithme : le Random Forest. Contrairement au KNN, ce modèle repose sur la création d'une multitude d'arbres de décision indépendants qui 'votent' pour la classe finale.
+
+Nous avons configuré une forêt de 100 arbres (ntree = 100). Chaque arbre analyse un sous-ensemble aléatoire de mots, ce qui permet au modèle de repérer des signaux faibles mais déterminants (comme des mots spécifiques à l'insatisfaction) que le KNN aurait pu ignorer. Cette approche est particulièrement robuste face au 'bruit' textuel et nous permet d'extraire une mesure d'importance des variables, nous indiquant quels mots ont le plus influencé la décision finale de l'intelligence artificielle.
+```{r}
+#  Charger l'outil (à chaque fois que tu ouvres RStudio)
+library(randomForest)
+# 2. Entraîner la forêt (On demande 100 arbres pour commencer, c'est assez rapide)
+# On utilise 'ntree = 100' pour ne pas faire chauffer l'ordi trop longtemps
+modele_rf <- randomForest(sentiment ~ ., 
+                          data = train_set, 
+                          ntree = 100, 
+                          importance = TRUE)
+
+# 3. Faire les prédictions
+pred_rf <- predict(modele_rf, newdata = test_set)
+
+# 4. Afficher la nouvelle Matrice de Confusion
+confusionMatrix(pred_rf, test_set$sentiment)
+
+
+```
+## XI. Interprétabilité : Quels mots dictent le sentiment ?
+
+Pour conclure notre étude, nous analysons l'importance des variables grâce à la fonction varImpPlot. Ce graphique est essentiel car il nous permet d'ouvrir la 'boîte noire' du modèle Random Forest.
+
+Nous observons quels termes ont eu le plus d'impact sur la précision du modèle. La présence de mots comme 'broke' ou 'boss' en haut du classement confirme que l'algorithme a identifié des signaux sémantiques forts pour distinguer les avis. Cette étape d'interprétabilité valide la cohérence de notre approche : l'IA utilise des concepts concrets (défauts techniques ou marques spécifiques) pour classer les commentaires, ce qui apporte une réelle valeur ajoutée à l'analyse métier de la satisfaction client.
+```{r}
+# Afficher les 15 mots les plus importants pour le modèle
+varImpPlot(modele_rf, n.var = 15, main = "Importance des mots dans la décision")
+```
+## CONCLUSION
+
+Au-delà de la performance technique, ce modèle de classification de sentiments est un outil d'aide à la décision pour l'acquisition de marques. En identifiant précisément les points de friction (mots-clés négatifs) et les leviers de satisfaction sur Amazon, nous pouvons évaluer le potentiel d'amélioration d'un produit avant rachat et anticiper sa rentabilité future.
